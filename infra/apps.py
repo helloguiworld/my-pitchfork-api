@@ -1,0 +1,10 @@
+from django.apps import AppConfig
+
+
+class InfraConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'infra'
+    verbose_name = 'Infrastructure'
+
+    def ready(self):
+        from . import signals  # noqa: F401

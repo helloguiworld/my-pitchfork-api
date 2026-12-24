@@ -52,6 +52,7 @@ INSTALLED_APPS = [
     
     'spotify',
     'common',
+    'infra',
     'users',
     'api',
 ]

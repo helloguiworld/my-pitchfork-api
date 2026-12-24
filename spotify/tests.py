@@ -250,4 +250,83 @@ class SpotifyTokenAndMaintenanceEndpointTests(APITestCase):
         )
         self.assertEqual(searches_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(searches_resp.data["count"], 1)
+        self.assertEqual(searches_resp.data["deleted_count"], 1)
+        self.assertEqual(searches_resp.data["searches"], ["old query"])
         self.assertFalse(Search.objects.filter(q="old query").exists())
+
+    def test_old_albums_preserves_active_search_and_chunks_deletions(self):
+        from spotify.services.album import old_albums, old_albums_safe
+        from spotify.services.search import old_searches
+
+        old_time = timezone.now() - timedelta(days=3)
+
+        stale_albums = [
+            Album.objects.create(id=f"chunk_alb_{i}", data={"id": f"chunk_alb_{i}", "name": f"Album {i}"})
+            for i in range(5)
+        ]
+        for alb in stale_albums:
+            Track.objects.create(id=f"trk_{alb.id}", album=alb, data={"id": f"trk_{alb.id}", "name": "Track 1"})
+
+        active_search_album = Album.objects.create(
+            id="active_search_alb",
+            data={"id": "active_search_alb", "name": "Active Search Album"},
+        )
+        Album.objects.filter(
+            id__in=[a.id for a in stale_albums] + [active_search_album.id]
+        ).update(updated_at=old_time)
+
+        active_search = Search.objects.create(q="fresh search")
+        active_search.albums.add(active_search_album)
+
+        stale_searches = [Search.objects.create(q=f"stale_q_{i}") for i in range(5)]
+        Search.objects.filter(q__in=[s.q for s in stale_searches]).update(updated_at=old_time)
+
+        # Dry-run should not delete anything
+        dry_albums = old_albums_safe(days=1, detailed=True, clean=False, chunk_size=2)
+        self.assertEqual(dry_albums["count"], 5)
+        self.assertEqual(len(dry_albums["albums"]), 5)
+        self.assertNotIn("deleted_count", dry_albums)
+        self.assertEqual(Album.objects.filter(id__startswith="chunk_alb_").count(), 5)
+
+        # Clean albums in chunks of 2; active_search_album must be preserved
+        cleaned_albums = old_albums(days=1, detailed=False, clean=True, chunk_size=2)
+        self.assertEqual(cleaned_albums["count"], 5)
+        self.assertEqual(cleaned_albums["deleted_count"], 5)
+        self.assertEqual(cleaned_albums["deleted_cascade_count"], 10)  # 5 albums + 5 tracks
+        self.assertEqual(cleaned_albums["skipped_count"], 0)
+        self.assertEqual(Album.objects.filter(id__startswith="chunk_alb_").count(), 0)
+        self.assertTrue(Album.objects.filter(id="active_search_alb").exists())
+
+        # Clean stale searches in chunks of 2; active search must be preserved
+        cleaned_searches = old_searches(days=1, detailed=True, clean=True, chunk_size=2)
+        self.assertEqual(cleaned_searches["count"], 5)
+        self.assertEqual(cleaned_searches["deleted_count"], 5)
+        self.assertEqual(Search.objects.filter(q__startswith="stale_q_").count(), 0)
+        self.assertTrue(Search.objects.filter(q="fresh search").exists())
+
+    def test_old_albums_fallback_on_protected_error_counts_skipped(self):
+        from django.db.models.deletion import ProtectedError
+        from django.db.models.query import QuerySet
+        from spotify.services.album import old_albums
+
+        old_time = timezone.now() - timedelta(days=3)
+        alb_ok = Album.objects.create(id="prot_ok", data={"id": "prot_ok", "name": "OK"})
+        alb_blocked = Album.objects.create(id="prot_blocked", data={"id": "prot_blocked", "name": "Blocked"})
+        Album.objects.filter(id__in=[alb_ok.id, alb_blocked.id]).update(updated_at=old_time)
+
+        real_delete = QuerySet.delete
+
+        def flaky_delete(qs):
+            pks = list(qs.values_list("pk", flat=True))
+            if "prot_blocked" in pks:
+                raise ProtectedError("protected", set())
+            return real_delete(qs)
+
+        with patch.object(QuerySet, "delete", autospec=True, side_effect=flaky_delete):
+            result = old_albums(days=1, clean=True, chunk_size=10)
+
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["deleted_count"], 1)
+        self.assertEqual(result["skipped_count"], 1)
+        self.assertFalse(Album.objects.filter(id="prot_ok").exists())
+        self.assertTrue(Album.objects.filter(id="prot_blocked").exists())

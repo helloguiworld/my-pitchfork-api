@@ -1,14 +1,17 @@
 import requests
 from django.utils import timezone
-from django.db.models import Count
+from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.db.models.deletion import ProtectedError
 from datetime import timedelta
 from ..exceptions import InvalidSpotifyToken, SpotifyResponseException
 from . import get_spotify_token
-from ..models import Album, Track
+from ..models import Album, Search, Track
 from ..serializers import AlbumCompleteSerializer
 
 MAX_ALBUM_STORAGE_TIME = timedelta(hours=12)
+DEFAULT_OLD_ALBUMS_DAYS = 1
+DEFAULT_ALBUM_CLEANUP_CHUNK_SIZE = 100
 
 def clean_album(album):
     return {
@@ -111,38 +114,37 @@ def get_albums(ids):
     else:
         raise SpotifyResponseException(response)
 
-def old_albums(days=1, detailed=False, clean=False):
-        now = timezone.now()
-        limit_date = now - timezone.timedelta(days=days)
-        albums_to_delete = (Album.objects
-            .annotate(reviews_count=Count('reviews'))
-            .filter(updated_at__lte=limit_date, reviews_count__exact=0)
-        )
+def _get_old_albums_queryset(limit_date):
+    from api.models import Review, TrackScore
+    from .search import get_current_search_hours_interval
 
-        count = albums_to_delete.count()
-        response_data = {
-            'days': days,
-            'now': now,
-            'limit': limit_date,
-            'count': count,
-        }
+    current_search_interval = get_current_search_hours_interval()
 
-        if detailed:
-            response_data['albums'] = [a.name for a in albums_to_delete]
+    has_reviews = Review.objects.filter(album_id=OuterRef('pk'))
+    has_track_scores = TrackScore.objects.filter(track__album_id=OuterRef('pk'))
+    has_active_search = Search.objects.filter(
+        albums=OuterRef('pk'),
+        updated_at__gt=current_search_interval,
+    )
 
-        if clean:
-            deleted_count, _ = albums_to_delete.delete()
-            response_data['deleted_count'] = deleted_count
-    
-        return response_data
+    return (
+        Album.objects.filter(updated_at__lte=limit_date)
+        .exclude(Exists(has_reviews))
+        .exclude(Exists(has_track_scores))
+        .exclude(Exists(has_active_search))
+    )
 
-def old_albums2(days=1, detailed=False, clean=False):
+
+def old_albums(
+    days=DEFAULT_OLD_ALBUMS_DAYS,
+    detailed=False,
+    clean=False,
+    chunk_size=DEFAULT_ALBUM_CLEANUP_CHUNK_SIZE,
+    ignore_protected=True,
+):
     now = timezone.now()
     limit_date = now - timezone.timedelta(days=days)
-    albums_to_delete = (Album.objects
-        .annotate(reviews_count=Count('reviews'))
-        .filter(updated_at__lte=limit_date, reviews_count__exact=0)
-    )
+    albums_to_delete = _get_old_albums_queryset(limit_date)
 
     count = albums_to_delete.count()
     response_data = {
@@ -153,17 +155,67 @@ def old_albums2(days=1, detailed=False, clean=False):
     }
 
     if detailed:
-        response_data['albums'] = [a.name for a in albums_to_delete]
+        response_data['albums'] = [
+            data.get('name', '') if isinstance(data, dict) else ''
+            for data in albums_to_delete.values_list('data', flat=True)
+        ]
 
     if clean:
-        deleted_total = 0
-        for album in albums_to_delete:
+        effective_chunk_size = max(
+            1, int(chunk_size if chunk_size is not None else DEFAULT_ALBUM_CLEANUP_CHUNK_SIZE)
+        )
+        deleted_albums = 0
+        deleted_cascade_total = 0
+        skipped_count = 0
+        last_pk = None
+
+        while True:
+            batch_qs = _get_old_albums_queryset(limit_date).order_by('pk')
+            if last_pk is not None:
+                batch_qs = batch_qs.filter(pk__gt=last_pk)
+            batch_pks = list(batch_qs.values_list('pk', flat=True)[:effective_chunk_size])
+            if not batch_pks:
+                break
+            last_pk = batch_pks[-1]
+
             try:
-                deleted_count, _ = album.delete()
-                deleted_total += deleted_count
+                with transaction.atomic():
+                    deleted_total, deleted_by_model = Album.objects.filter(
+                        pk__in=batch_pks
+                    ).delete()
+                    deleted_albums += deleted_by_model.get(Album._meta.label, 0)
+                    deleted_cascade_total += deleted_total
             except ProtectedError:
-                # Ignora álbuns que não podem ser deletados e continua
-                continue
-        response_data['deleted_count'] = deleted_total
+                if not ignore_protected:
+                    raise
+                for album_pk in batch_pks:
+                    try:
+                        with transaction.atomic():
+                            deleted_total, deleted_by_model = Album.objects.filter(
+                                pk=album_pk
+                            ).delete()
+                            deleted_albums += deleted_by_model.get(Album._meta.label, 0)
+                            deleted_cascade_total += deleted_total
+                    except ProtectedError:
+                        skipped_count += 1
+
+        response_data['deleted_count'] = deleted_albums
+        response_data['deleted_cascade_count'] = deleted_cascade_total
+        response_data['skipped_count'] = skipped_count
 
     return response_data
+
+
+def old_albums_safe(
+    days=DEFAULT_OLD_ALBUMS_DAYS,
+    detailed=False,
+    clean=False,
+    chunk_size=DEFAULT_ALBUM_CLEANUP_CHUNK_SIZE,
+):
+    return old_albums(
+        days=days,
+        detailed=detailed,
+        clean=clean,
+        chunk_size=chunk_size,
+        ignore_protected=True,
+    )

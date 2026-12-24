@@ -31,10 +31,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-93!1&80ov-k3rhb-r_pvs(*3c0@(acqj2$407gjitk2ucgsn5h'
+IS_PRODUCTION = bool(os.environ.get('PRODUCTION'))
+SECRET_KEY = os.environ.get('SECRET_KEY')
+if not SECRET_KEY:
+    if IS_PRODUCTION:
+        raise RuntimeError("The SECRET_KEY environment variable is required in production.")
+    SECRET_KEY = 'django-insecure-dev-only-key-do-not-use-in-production'
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+_debug_env = os.environ.get('DEBUG')
+if _debug_env is not None:
+    DEBUG = _debug_env.strip().lower() in ('1', 'true', 'yes', 'on')
+else:
+    DEBUG = not IS_PRODUCTION
 
 # Application definition
 

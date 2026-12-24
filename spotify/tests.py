@@ -330,3 +330,43 @@ class SpotifyTokenAndMaintenanceEndpointTests(APITestCase):
         self.assertEqual(result["skipped_count"], 1)
         self.assertFalse(Album.objects.filter(id="prot_ok").exists())
         self.assertTrue(Album.objects.filter(id="prot_blocked").exists())
+
+    def test_cleanup_spotify_cache_management_command(self):
+        from io import StringIO
+        from django.core.management import call_command
+
+        old_time = timezone.now() - timedelta(days=3)
+        stale_album = Album.objects.create(id="cmd_stale", data={"id": "cmd_stale", "name": "Cmd Stale"})
+        reviewed_album = Album.objects.create(id="cmd_reviewed", data={"id": "cmd_reviewed", "name": "Cmd Reviewed"})
+        Review.objects.create(account=self.account, album=reviewed_album, score=Decimal("8.0"))
+        Album.objects.filter(id__in=[stale_album.id, reviewed_album.id]).update(updated_at=old_time)
+
+        stale_search = Search.objects.create(q="cmd old search")
+        stale_search.albums.add(stale_album)
+        Search.objects.filter(q=stale_search.q).update(updated_at=old_time)
+
+        dry_out = StringIO()
+        call_command("cleanup_spotify_cache", "--days", "1", stdout=dry_out)
+        self.assertIn("mode=DRY-RUN", dry_out.getvalue())
+        self.assertTrue(Search.objects.filter(q=stale_search.q).exists())
+        self.assertTrue(Album.objects.filter(id=stale_album.id).exists())
+
+        clean_out = StringIO()
+        call_command(
+            "cleanup_spotify_cache",
+            "--days",
+            "1",
+            "--clean",
+            "--search-chunk-size",
+            "1",
+            "--album-chunk-size",
+            "1",
+            stdout=clean_out,
+        )
+        output = clean_out.getvalue()
+        self.assertIn("mode=CLEAN", output)
+        self.assertIn("[searches] eligible=1 deleted=1", output)
+        self.assertIn("[albums] eligible=1 deleted=1", output)
+        self.assertFalse(Search.objects.filter(q=stale_search.q).exists())
+        self.assertFalse(Album.objects.filter(id=stale_album.id).exists())
+        self.assertTrue(Album.objects.filter(id=reviewed_album.id).exists())

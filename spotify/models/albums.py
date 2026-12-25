@@ -4,7 +4,7 @@ class Album(models.Model):
     id = models.CharField(primary_key=True, max_length=50, unique=True)
     data = models.JSONField()
     
-    updated_at = models.DateTimeField(auto_now=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
     
     @property
     def name(self):

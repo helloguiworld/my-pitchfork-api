@@ -7,7 +7,7 @@ class OldConsultSerializer(serializers.Serializer):
     days = serializers.IntegerField(required=False, default=1, min_value=0)
     detailed = serializers.BooleanField(required=False, default=False)
     clean = serializers.BooleanField(required=False, default=False)
-    chunk_size = serializers.IntegerField(required=False, min_value=1)
+    chunk_size = serializers.IntegerField(required=False, min_value=1, max_value=1000)
 
 class OldSearchesViewSet(viewsets.ViewSet):
     def create(self, request):

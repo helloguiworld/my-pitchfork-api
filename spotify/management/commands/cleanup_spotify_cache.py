@@ -2,7 +2,6 @@ from django.core.management.base import BaseCommand
 
 from spotify.services.album import (
     DEFAULT_ALBUM_CLEANUP_CHUNK_SIZE,
-    DEFAULT_OLD_ALBUMS_DAYS,
     old_albums,
 )
 from spotify.services.search import (
@@ -77,7 +76,7 @@ class Command(BaseCommand):
         )
 
         albums_result = old_albums(
-            days=days if days is not None else DEFAULT_OLD_ALBUMS_DAYS,
+            days=days,
             detailed=detailed,
             clean=clean,
             chunk_size=album_chunk_size,

@@ -219,6 +219,22 @@ class SpotifyTokenAndMaintenanceEndpointTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data, {"access_token": "secret-token"})
 
+    def test_old_cleanup_endpoints_validate_chunk_size_bounds(self):
+        self.client.force_authenticate(user=self.admin_user)
+        for url in ("/spotify/old-searches/", "/spotify/old-albums/"):
+            self.assertEqual(
+                self.client.post(url, {"chunk_size": 1001}, format="json").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                self.client.post(url, {"chunk_size": 0}, format="json").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                self.client.post(url, {"chunk_size": 1000}, format="json").status_code,
+                status.HTTP_200_OK,
+            )
+
     def test_old_albums_and_searches_cleanup_preserves_reviewed_albums(self):
         self.assertEqual(self.client.post("/spotify/old-albums/", {}, format="json").status_code, status.HTTP_401_UNAUTHORIZED)
 
@@ -254,10 +270,13 @@ class SpotifyTokenAndMaintenanceEndpointTests(APITestCase):
         self.assertEqual(searches_resp.data["searches"], ["old query"])
         self.assertFalse(Search.objects.filter(q="old query").exists())
 
-    def test_old_albums_preserves_active_search_and_chunks_deletions(self):
-        from spotify.services.album import old_albums, old_albums_safe
+    @patch("spotify.services.search.get_current_search_hours_interval")
+    def test_old_albums_preserves_active_search_and_chunks_deletions(self, mock_interval):
+        from spotify.services.album import old_albums
         from spotify.services.search import old_searches
 
+        # Freeze the active search window so the test never flakes at interval boundaries.
+        mock_interval.return_value = timezone.now() - timedelta(hours=1)
         old_time = timezone.now() - timedelta(days=3)
 
         stale_albums = [
@@ -282,7 +301,7 @@ class SpotifyTokenAndMaintenanceEndpointTests(APITestCase):
         Search.objects.filter(q__in=[s.q for s in stale_searches]).update(updated_at=old_time)
 
         # Dry-run should not delete anything
-        dry_albums = old_albums_safe(days=1, detailed=True, clean=False, chunk_size=2)
+        dry_albums = old_albums(days=1, detailed=True, clean=False, chunk_size=2)
         self.assertEqual(dry_albums["count"], 5)
         self.assertEqual(len(dry_albums["albums"]), 5)
         self.assertNotIn("deleted_count", dry_albums)

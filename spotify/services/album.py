@@ -204,18 +204,3 @@ def old_albums(
         response_data['skipped_count'] = skipped_count
 
     return response_data
-
-
-def old_albums_safe(
-    days=DEFAULT_OLD_ALBUMS_DAYS,
-    detailed=False,
-    clean=False,
-    chunk_size=DEFAULT_ALBUM_CLEANUP_CHUNK_SIZE,
-):
-    return old_albums(
-        days=days,
-        detailed=detailed,
-        clean=clean,
-        chunk_size=chunk_size,
-        ignore_protected=True,
-    )
